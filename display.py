@@ -856,7 +856,6 @@ def render_simulation_results(
         st.plotly_chart(fig_aca, use_container_width=True, config={"scrollZoom": False})
 
         if "Taxable_Accounts_Balance" in results_df.columns:
-            fig_accounts = go.Figure()
             active_strat_name = (
                 overlay_selection
                 if overlay_selection != "None" and overlay_selection in overlay_strategy_map
@@ -864,10 +863,6 @@ def render_simulation_results(
             )
             active_cfg = overlay_strategy_map[active_strat_name]
             strat_label = active_strat_name.replace(" Portfolio Value", "")
-            t_col = active_cfg["taxable_col"]
-            po_col = active_cfg["post_tax_col"]
-            pr_col = active_cfg["pretax_col"]
-
 
             t_wd_col = active_cfg.get("taxable_wd_col")
             po_wd_col = active_cfg.get("post_tax_wd_col")

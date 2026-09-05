@@ -806,8 +806,41 @@ def test_render_simulation_results_displays_withdrawal_breakdown_by_account():
          patch("streamlit.caption"), \
          patch("streamlit.info"):
         display.render_simulation_results(enriched)
-        chart_titles = [c.args[0].layout.title.text for c in mock_chart.call_args_list if hasattr(c.args[0].layout, "title") and c.args[0].layout.title]
+        charts = [c.args[0] for c in mock_chart.call_args_list if hasattr(c.args[0].layout, "title") and c.args[0].layout.title]
+        chart_titles = [c.layout.title.text for c in charts]
         assert "Withdrawal Breakdown by Account (Value w/CAPE)" in chart_titles
+
+
+def test_account_balances_timing_and_depletion_zeroing():
+    accounts = [
+        {"account_type": "taxable", "asset_type": "equity", "cost_basis": 100_000.0, "total": 100_000.0},
+    ]
+    market_data = pd.DataFrame({
+        "Date": pd.date_range("2026-01-01", periods=4, freq="MS"),
+        "Real Total Return Price": [100.0, 50.0, 150.0, 200.0],  # 50% drop in month 0
+        "Real Total Bond Returns": [100.0, 100.0, 100.0, 100.0],
+    })
+    results = pd.DataFrame({
+        "Date": pd.date_range("2026-01-01", periods=4, freq="MS"),
+        "Withdrawal": [10_000.0, 10_000.0, 0.0, 0.0],
+        "Total_Spending": [10_000.0, 10_000.0, 0.0, 0.0],
+        "Portfolio_Value": [90_000.0, 35_000.0, 0.0, 0.0],  # Depletes in month 2
+    })
+
+    enriched = add_tax_metrics_to_withdrawal_results(
+        results, accounts, "single", 50, market_data=market_data
+    )
+
+    # Month 0: account balance should be recorded BEFORE month 0's market return (100k - withdrawal)
+    # rather than having the 50% drop applied immediately to month 0
+    m0_taxable = enriched["Taxable_Accounts_Balance"].iloc[0]
+    m0_gross = enriched["Tax_Inclusive_Withdrawal"].iloc[0]
+    assert m0_taxable == pytest.approx(100_000.0 - m0_gross, abs=1e-3)
+
+    # When Portfolio_Value is 0 (depleted), account balances must be 0 and not compound with market returns
+    assert enriched["Taxable_Accounts_Balance"].iloc[2] == 0.0
+    assert enriched["Taxable_Accounts_Balance"].iloc[3] == 0.0
+
 
 
 

@@ -803,37 +803,64 @@ def add_tax_metrics_to_withdrawal_results(
 
             # Monthly simulation of accounts
             gross_factor = annual_gross_draw / year_spending_total if year_spending_total > 0.0 else 1.0
+            val_col = {
+                "": "Portfolio_Value",
+                "Fixed_": "Fixed_SR_Value",
+                "CAPE_": "CAPE_Value",
+                "VPW_": "VPW_Value",
+            }.get(prefix, "Portfolio_Value")
             for idx in year_group["_orig_idx"]:
-                m_spend = float(spending_needs.iloc[idx])
-                m_gross = m_spend * gross_factor
-                alloc = allocate_account_withdrawal(working_accounts, m_gross)
-                working_accounts = alloc["accounts"]
-                txs = alloc.get("transactions", [])
-                taxable_withdrawals.append(
-                    sum(float(t["amount"]) for t in txs if t.get("account_type") == "taxable")
-                )
-                pretax_withdrawals.append(
-                    sum(float(t["amount"]) for t in txs if t.get("account_type") == "retirement_pretax")
-                )
-                post_tax_withdrawals.append(
-                    sum(float(t["amount"]) for t in txs if t.get("account_type") == "retirement_post_tax")
-                )
-                s_ret = float(stock_returns[idx])
-                b_ret = float(bond_returns[idx])
-                ex_us_ret = float(ex_us_returns[idx])
-                for acc in working_accounts:
-                    if acc.asset_type == "equity":
-                        acc.total *= s_ret
-                    elif acc.asset_type == "equity ex-US":
-                        acc.total *= ex_us_ret
-                    else:
-                        acc.total *= b_ret
+                is_strat_depleted = (
+                    val_col in enriched.columns
+                    and float(enriched[val_col].iloc[idx]) <= 1e-9
+                ) or all(acc.total <= 1e-9 for acc in working_accounts)
 
-                taxable_balances.append(_taxable_account_balance(working_accounts))
-                pretax_balances.append(_pretax_account_balance(working_accounts))
-                post_tax_balances.append(_post_tax_account_balance(working_accounts))
+                if is_strat_depleted:
+                    for acc in working_accounts:
+                        acc.total = 0.0
+                        acc.cost_basis = 0.0
+                    taxable_withdrawals.append(0.0)
+                    pretax_withdrawals.append(0.0)
+                    post_tax_withdrawals.append(0.0)
+                    taxable_balances.append(0.0)
+                    pretax_balances.append(0.0)
+                    post_tax_balances.append(0.0)
+                else:
+                    m_spend = float(spending_needs.iloc[idx])
+                    m_gross = m_spend * gross_factor
+                    alloc = allocate_account_withdrawal(working_accounts, m_gross)
+                    working_accounts = alloc["accounts"]
+                    txs = alloc.get("transactions", [])
+                    taxable_withdrawals.append(
+                        sum(float(t["amount"]) for t in txs if t.get("account_type") == "taxable")
+                    )
+                    pretax_withdrawals.append(
+                        sum(float(t["amount"]) for t in txs if t.get("account_type") == "retirement_pretax")
+                    )
+                    post_tax_withdrawals.append(
+                        sum(float(t["amount"]) for t in txs if t.get("account_type") == "retirement_post_tax")
+                    )
 
-            if target_stock_pct is not None:
+                    # Record account balances after withdrawal, before market returns
+                    # to align with Portfolio_Value timing
+                    taxable_balances.append(_taxable_account_balance(working_accounts))
+                    pretax_balances.append(_pretax_account_balance(working_accounts))
+                    post_tax_balances.append(_post_tax_account_balance(working_accounts))
+
+                    # Apply market returns for remaining balance into next month
+                    if idx < len(enriched) - 1:
+                        s_ret = float(stock_returns[idx])
+                        b_ret = float(bond_returns[idx])
+                        ex_us_ret = float(ex_us_returns[idx])
+                        for acc in working_accounts:
+                            if acc.asset_type == "equity":
+                                acc.total *= s_ret
+                            elif acc.asset_type == "equity ex-US":
+                                acc.total *= ex_us_ret
+                            else:
+                                acc.total *= b_ret
+
+            if target_stock_pct is not None and not is_strat_depleted:
                 working_accounts = rebalance_retirement_accounts(working_accounts, target_stock_pct)["accounts"]
 
         enriched[f"{prefix}Tax_Paid"] = taxes
@@ -846,13 +873,6 @@ def add_tax_metrics_to_withdrawal_results(
         enriched[f"{prefix}Taxable_Withdrawal"] = taxable_withdrawals
         enriched[f"{prefix}Pretax_Withdrawal"] = pretax_withdrawals
         enriched[f"{prefix}Post_Tax_Withdrawal"] = post_tax_withdrawals
-        if prefix == "":
-            enriched["Taxable_Accounts_Balance"] = taxable_balances
-            enriched["Pretax_Accounts_Balance"] = pretax_balances
-            enriched["Post_Tax_Accounts_Balance"] = post_tax_balances
-            enriched["Taxable_Withdrawal"] = taxable_withdrawals
-            enriched["Pretax_Withdrawal"] = pretax_withdrawals
-            enriched["Post_Tax_Withdrawal"] = post_tax_withdrawals
 
     return enriched
 
