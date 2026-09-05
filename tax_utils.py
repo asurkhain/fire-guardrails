@@ -126,6 +126,26 @@ def _taxable_account_balance(accounts: Iterable[PortfolioAccount]) -> float:
     )
 
 
+def _pretax_account_balance(accounts: Iterable[PortfolioAccount]) -> float:
+    """Return the total balance across all pre-tax retirement accounts."""
+
+    return sum(
+        float(account.total)
+        for account in accounts
+        if account.account_type == "retirement_pretax"
+    )
+
+
+def _post_tax_account_balance(accounts: Iterable[PortfolioAccount]) -> float:
+    """Return the total balance across all post-tax retirement accounts."""
+
+    return sum(
+        float(account.total)
+        for account in accounts
+        if account.account_type == "retirement_post_tax"
+    )
+
+
 def settle_taxable_bond_gains(
     accounts: Iterable[PortfolioAccount | Mapping[str, Any]],
 ) -> dict[str, Any]:
@@ -715,13 +735,14 @@ def add_tax_metrics_to_withdrawal_results(
         aca_surcharges: list[float] = []
         gross_draws: list[float] = []
         tax_rates: list[float] = []
-        taxable_balances: list[float] | None = [] if prefix == "" else None
-        track_taxable_balances = (
-            prefix == ""
-            and _taxable_account_balance(working_accounts) > 1e-9
-        )
+        taxable_balances: list[float] = []
+        pretax_balances: list[float] = []
+        post_tax_balances: list[float] = []
         if spending_column in enriched.columns:
-            cashflow = pd.to_numeric(enriched.get("Net_Cashflow", 0.0), errors="coerce").fillna(0.0)
+            if "Net_Cashflow" in enriched.columns:
+                cashflow = pd.to_numeric(enriched["Net_Cashflow"], errors="coerce").fillna(0.0)
+            else:
+                cashflow = pd.Series(0.0, index=enriched.index)
             spending_needs = (pd.to_numeric(enriched[spending_column], errors="coerce").fillna(0.0) - cashflow).clip(lower=0.0)
         else:
             cashflow = pd.Series(0.0, index=enriched.index)
@@ -794,8 +815,9 @@ def add_tax_metrics_to_withdrawal_results(
                     else:
                         acc.total *= b_ret
 
-                if track_taxable_balances and taxable_balances is not None:
-                    taxable_balances.append(_taxable_account_balance(working_accounts))
+                taxable_balances.append(_taxable_account_balance(working_accounts))
+                pretax_balances.append(_pretax_account_balance(working_accounts))
+                post_tax_balances.append(_post_tax_account_balance(working_accounts))
 
             if target_stock_pct is not None:
                 working_accounts = rebalance_retirement_accounts(working_accounts, target_stock_pct)["accounts"]
@@ -804,8 +826,14 @@ def add_tax_metrics_to_withdrawal_results(
         enriched[f"{prefix}ACA_Surcharge"] = aca_surcharges
         enriched[f"{prefix}Tax_Inclusive_Withdrawal"] = gross_draws
         enriched[f"{prefix}Tax_Rate"] = tax_rates
-        if track_taxable_balances and taxable_balances is not None:
+        enriched[f"{prefix}Taxable_Accounts_Balance"] = taxable_balances
+        enriched[f"{prefix}Pretax_Accounts_Balance"] = pretax_balances
+        enriched[f"{prefix}Post_Tax_Accounts_Balance"] = post_tax_balances
+        if prefix == "":
             enriched["Taxable_Accounts_Balance"] = taxable_balances
+            enriched["Pretax_Accounts_Balance"] = pretax_balances
+            enriched["Post_Tax_Accounts_Balance"] = post_tax_balances
+
     return enriched
 
 

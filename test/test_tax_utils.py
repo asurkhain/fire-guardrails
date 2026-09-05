@@ -657,3 +657,50 @@ def test_historical_tax_percentile_row_independent_quantiles():
     assert row_legacy["50th"] == "30.0%"
 
 
+def test_tax_metrics_track_all_account_type_balances():
+    from tax_utils import (
+        _pretax_account_balance,
+        _post_tax_account_balance,
+        _taxable_account_balance,
+        normalize_accounts,
+    )
+
+    accounts = [
+        {"account_type": "taxable", "asset_type": "equity", "cost_basis": 50_000.0, "total": 100_000.0},
+        {"account_type": "retirement pretax", "asset_type": "equity", "cost_basis": 0.0, "total": 300_000.0},
+        {"account_type": "retirement post tax", "asset_type": "equity", "cost_basis": 200_000.0, "total": 200_000.0},
+    ]
+    norm = normalize_accounts(accounts)
+    assert _taxable_account_balance(norm) == 100_000.0
+    assert _pretax_account_balance(norm) == 300_000.0
+    assert _post_tax_account_balance(norm) == 200_000.0
+
+    results = pd.DataFrame({
+        "Date": pd.date_range("2020-01-01", periods=12, freq="MS"),
+        "Withdrawal": [5_000.0] * 12,
+        "Total_Spending": [5_000.0] * 12,
+        "Fixed_SR_Withdrawal": [4_000.0] * 12,
+        "Fixed_SR_Total_Spending": [4_000.0] * 12,
+    })
+
+    enriched = add_tax_metrics_to_withdrawal_results(results, accounts, "single", 45)
+
+    # Check Guardrail account balance columns
+    assert "Taxable_Accounts_Balance" in enriched.columns
+    assert "Pretax_Accounts_Balance" in enriched.columns
+    assert "Post_Tax_Accounts_Balance" in enriched.columns
+    assert len(enriched["Pretax_Accounts_Balance"]) == 12
+    assert len(enriched["Post_Tax_Accounts_Balance"]) == 12
+
+    # Check Fixed SR account balance columns
+    assert "Fixed_Taxable_Accounts_Balance" in enriched.columns
+    assert "Fixed_Pretax_Accounts_Balance" in enriched.columns
+    assert "Fixed_Post_Tax_Accounts_Balance" in enriched.columns
+
+    # Taxable is drawn first, so pretax and post-tax should remain intact while taxable is being drawn down
+    assert enriched["Pretax_Accounts_Balance"].iloc[0] == 300_000.0
+    assert enriched["Post_Tax_Accounts_Balance"].iloc[0] == 200_000.0
+    assert enriched["Taxable_Accounts_Balance"].iloc[0] < 100_000.0
+
+
+

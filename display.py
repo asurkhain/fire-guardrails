@@ -161,12 +161,78 @@ def render_simulation_results(
         st.info("No simulation results to display.")
         return
 
-    show_guardrail_hits = st.checkbox(
-        "Show guardrail hit markers",
-        value=True,
-        help="Toggle vertical dotted lines at guardrail hits.",
-        key="show_guardrail_hits"
+    has_tax_overlay = any(
+        col in results_df.columns
+        for col in [
+            "Taxable_Accounts_Balance",
+            "Fixed_Taxable_Accounts_Balance",
+            "CAPE_Taxable_Accounts_Balance",
+            "VPW_Taxable_Accounts_Balance",
+        ]
     )
+
+    overlay_strategy_map = {
+        "Guardrail Portfolio Value": {
+            "value_col": "Portfolio_Value",
+            "taxable_col": "Taxable_Accounts_Balance",
+            "post_tax_col": "Post_Tax_Accounts_Balance",
+            "pretax_col": "Pretax_Accounts_Balance",
+        },
+        "Value w/Fixed SR": {
+            "value_col": "Fixed_SR_Value",
+            "taxable_col": "Fixed_Taxable_Accounts_Balance",
+            "post_tax_col": "Fixed_Post_Tax_Accounts_Balance",
+            "pretax_col": "Fixed_Pretax_Accounts_Balance",
+        },
+        "Value w/CAPE": {
+            "value_col": "CAPE_Value",
+            "taxable_col": "CAPE_Taxable_Accounts_Balance",
+            "post_tax_col": "CAPE_Post_Tax_Accounts_Balance",
+            "pretax_col": "CAPE_Pretax_Accounts_Balance",
+        },
+        "Value w/VPW": {
+            "value_col": "VPW_Value",
+            "taxable_col": "VPW_Taxable_Accounts_Balance",
+            "post_tax_col": "VPW_Post_Tax_Accounts_Balance",
+            "pretax_col": "VPW_Pretax_Accounts_Balance",
+        },
+    }
+
+    if has_tax_overlay:
+        ctrl_col1, ctrl_col2 = st.columns([1, 1])
+        with ctrl_col1:
+            show_guardrail_hits = st.checkbox(
+                "Show guardrail hit markers",
+                value=True,
+                help="Toggle vertical dotted lines at guardrail hits.",
+                key="show_guardrail_hits",
+            )
+        with ctrl_col2:
+            overlay_options = ["None"]
+            if "Portfolio_Value" in results_df.columns:
+                overlay_options.append("Guardrail Portfolio Value")
+            if fixed_monthly_withdrawal is not None and "Fixed_SR_Value" in results_df.columns:
+                overlay_options.append("Value w/Fixed SR")
+            if "CAPE_Value" in results_df.columns:
+                overlay_options.append("Value w/CAPE")
+            if "VPW_Value" in results_df.columns:
+                overlay_options.append("Value w/VPW")
+
+            overlay_selection = st.selectbox(
+                "Account Type Overlay (Value Graph)",
+                options=overlay_options,
+                index=0,
+                help="Overlay shaded areas under the selected portfolio value showing Taxable, Post-Tax, and Pre-Tax account balances.",
+                key="taxable_overlay_strategy",
+            )
+    else:
+        show_guardrail_hits = st.checkbox(
+            "Show guardrail hit markers",
+            value=True,
+            help="Toggle vertical dotted lines at guardrail hits.",
+            key="show_guardrail_hits",
+        )
+        overlay_selection = "None"
 
     init_withdrawal = float(results_df['Withdrawal'].iloc[0]) if not results_df.empty else 0.0
     yearly_scale = float(MONTHS_PER_YEAR)
@@ -200,6 +266,77 @@ def render_simulation_results(
             formatted_total_spending_diff,  # Use the pre-formatted string here as customdata[0]
             total_spending_pct_diff
         ])
+
+    if overlay_selection != "None" and overlay_selection in overlay_strategy_map:
+        cfg = overlay_strategy_map[overlay_selection]
+        val_col = cfg["value_col"]
+        tax_col = cfg["taxable_col"]
+        post_col = cfg["post_tax_col"]
+        pre_col = cfg["pretax_col"]
+
+        if val_col in results_df.columns and tax_col in results_df.columns:
+            v = pd.to_numeric(results_df[val_col], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+            b_tax = pd.to_numeric(results_df.get(tax_col, 0.0), errors="coerce").fillna(0.0).to_numpy(dtype=float)
+            b_post = pd.to_numeric(results_df.get(post_col, 0.0), errors="coerce").fillna(0.0).to_numpy(dtype=float)
+            b_pre = pd.to_numeric(results_df.get(pre_col, 0.0), errors="coerce").fillna(0.0).to_numpy(dtype=float)
+
+            tot_b = b_tax + b_post + b_pre
+            valid_mask = tot_b > 1e-9
+
+            p_tax = np.where(valid_mask, b_tax / tot_b, 0.0)
+            p_post = np.where(valid_mask, b_post / tot_b, 0.0)
+            p_pre = np.where(valid_mask, b_pre / tot_b, 0.0)
+
+            y_tax = v * p_tax
+            y_post = v * p_post
+            y_pre = v * p_pre
+
+            fig.add_trace(
+                go.Scatter(
+                    x=results_df['Date'],
+                    y=y_tax,
+                    mode='lines',
+                    stackgroup='tax_account_overlay',
+                    name='Taxable Accounts',
+                    line=dict(width=0.5, color='rgba(46, 204, 113, 0.8)'),
+                    fillcolor='rgba(46, 204, 113, 0.35)',
+                    customdata=np.column_stack([y_tax, p_tax, b_tax]),
+                    hovertemplate='<b>%{fullData.name}</b>: $%{customdata[0]:,.0f} (%{customdata[1]:.1%})<extra></extra>'
+                ),
+                row=1,
+                col=1
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=results_df['Date'],
+                    y=y_post,
+                    mode='lines',
+                    stackgroup='tax_account_overlay',
+                    name='Post-Tax Accounts',
+                    line=dict(width=0.5, color='rgba(155, 89, 182, 0.8)'),
+                    fillcolor='rgba(155, 89, 182, 0.35)',
+                    customdata=np.column_stack([y_post, p_post, b_post]),
+                    hovertemplate='<b>%{fullData.name}</b>: $%{customdata[0]:,.0f} (%{customdata[1]:.1%})<extra></extra>'
+                ),
+                row=1,
+                col=1
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=results_df['Date'],
+                    y=y_pre,
+                    mode='lines',
+                    stackgroup='tax_account_overlay',
+                    name='Pre-Tax Accounts',
+                    line=dict(width=0.5, color='rgba(243, 156, 18, 0.8)'),
+                    fillcolor='rgba(243, 156, 18, 0.35)',
+                    customdata=np.column_stack([y_pre, p_pre, b_pre]),
+                    hovertemplate='<b>%{fullData.name}</b>: $%{customdata[0]:,.0f} (%{customdata[1]:.1%})<extra></extra>'
+                ),
+                row=1,
+                col=1
+            )
+
 
     if fixed_monthly_withdrawal is not None and 'Fixed_SR_Value' in results_df.columns:
         fig.add_trace(
@@ -705,6 +842,70 @@ def render_simulation_results(
             margin=dict(l=10, r=10, t=60, b=40),
         )
         st.plotly_chart(fig_aca, use_container_width=True, config={"scrollZoom": False})
+
+        if "Taxable_Accounts_Balance" in results_df.columns:
+            fig_accounts = go.Figure()
+            active_strat_name = (
+                overlay_selection
+                if overlay_selection != "None" and overlay_selection in overlay_strategy_map
+                else "Guardrail Portfolio Value"
+            )
+            active_cfg = overlay_strategy_map[active_strat_name]
+            strat_label = active_strat_name.replace(" Portfolio Value", "")
+            t_col = active_cfg["taxable_col"]
+            po_col = active_cfg["post_tax_col"]
+            pr_col = active_cfg["pretax_col"]
+
+            if t_col in results_df.columns:
+                fig_accounts.add_trace(
+                    go.Scatter(
+                        x=results_df["Date"],
+                        y=pd.to_numeric(results_df[t_col], errors="coerce").fillna(0.0),
+                        mode="lines",
+                        stackgroup="account_balances_bottom",
+                        name="Taxable Accounts",
+                        line=dict(width=0.5, color="rgba(46, 204, 113, 0.8)"),
+                        fillcolor="rgba(46, 204, 113, 0.35)",
+                        hovertemplate="<b>%{fullData.name}</b>: $%{y:,.0f}<extra></extra>",
+                    )
+                )
+            if po_col in results_df.columns:
+                fig_accounts.add_trace(
+                    go.Scatter(
+                        x=results_df["Date"],
+                        y=pd.to_numeric(results_df[po_col], errors="coerce").fillna(0.0),
+                        mode="lines",
+                        stackgroup="account_balances_bottom",
+                        name="Post-Tax Accounts",
+                        line=dict(width=0.5, color="rgba(155, 89, 182, 0.8)"),
+                        fillcolor="rgba(155, 89, 182, 0.35)",
+                        hovertemplate="<b>%{fullData.name}</b>: $%{y:,.0f}<extra></extra>",
+                    )
+                )
+            if pr_col in results_df.columns:
+                fig_accounts.add_trace(
+                    go.Scatter(
+                        x=results_df["Date"],
+                        y=pd.to_numeric(results_df[pr_col], errors="coerce").fillna(0.0),
+                        mode="lines",
+                        stackgroup="account_balances_bottom",
+                        name="Pre-Tax Accounts",
+                        line=dict(width=0.5, color="rgba(243, 156, 18, 0.8)"),
+                        fillcolor="rgba(243, 156, 18, 0.35)",
+                        hovertemplate="<b>%{fullData.name}</b>: $%{y:,.0f}<extra></extra>",
+                    )
+                )
+            fig_accounts.update_layout(
+                title=f"Account Balances Over Time ({strat_label})",
+                xaxis_title="Date",
+                yaxis_title="Account Balance ($)",
+                yaxis=dict(tickprefix="$", tickformat=",.0f", rangemode="tozero"),
+                hovermode="x unified",
+                height=360,
+                margin=dict(l=10, r=10, t=60, b=40),
+            )
+            st.plotly_chart(fig_accounts, use_container_width=True, config={"scrollZoom": False})
+
 
     final_summary_rows = [
         {
