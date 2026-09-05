@@ -234,6 +234,8 @@ def test_tax_metrics_track_aca_surcharge_separately_from_regular_tax():
     enriched = add_tax_metrics_to_withdrawal_results(results, accounts, "single", 42)
 
     assert enriched["ACA_Surcharge"].sum() == pytest.approx(8_000)
+    expected_rate = (enriched["Tax_Paid"].iloc[0] + enriched["ACA_Surcharge"].iloc[0]) / enriched["Tax_Inclusive_Withdrawal"].iloc[0]
+    assert enriched["Tax_Rate"].iloc[0] == pytest.approx(expected_rate)
 
 
 def test_funding_grosses_up_account_draw_for_tax():
@@ -399,14 +401,38 @@ def test_summarize_tax_metrics_splits_federal_tax_and_aca_surcharge():
 
     summary = summarize_tax_metrics_from_results(results, initial_portfolio=1_000_000, current_age=42)
 
-    assert summary["Total_Tax_Paid"] == pytest.approx(8_000.0)
+    assert summary["Total_Tax_Paid"] == pytest.approx(10_000.0)
+    assert summary["Total_Federal_Tax"] == pytest.approx(8_000.0)
     assert summary["Total_ACA_Surcharge"] == pytest.approx(2_000.0)
     assert summary["Total_Gross_Withdrawal"] == pytest.approx(40_000.0)
-    assert summary["Lifetime_Tax_Rate"] == pytest.approx(0.20)
-    assert summary["Pre65_Lifetime_Tax_Rate"] == pytest.approx(0.20)
+    assert summary["Lifetime_Tax_Rate"] == pytest.approx(0.25)
+    assert summary["Pre65_Lifetime_Tax_Rate"] == pytest.approx(0.25)
     assert summary["Avg_Annual_Tax_Pct"] == pytest.approx(0.005)
+    assert summary["Pre65_Avg_Annual_Tax_Pct"] == pytest.approx(0.005)
     assert summary["Pre65_Cliff_Years"] == 2
     assert summary["Pre65_Subsidized_Years"] == 0
+
+
+def test_tax_metrics_include_aca_surcharge_when_federal_tax_is_zero():
+    # Scenario where federal income tax is $0 but ACA surcharge is paid
+    results = pd.DataFrame({
+        "Tax_Paid": [0.0, 0.0],
+        "ACA_Surcharge": [4_000.0, 4_000.0],
+        "Tax_Inclusive_Withdrawal": [24_000.0, 24_000.0],
+        "Portfolio_Value": [900_000.0, 880_000.0],
+        "Withdrawal": [20_000.0, 20_000.0],
+        "Date": pd.date_range("2026-01-01", periods=2, freq="YS"),
+    })
+
+    summary = summarize_tax_metrics_from_results(results, initial_portfolio=1_000_000, current_age=50)
+
+    assert summary["Total_Tax_Paid"] == pytest.approx(8_000.0)
+    assert summary["Total_Federal_Tax"] == pytest.approx(0.0)
+    assert summary["Total_ACA_Surcharge"] == pytest.approx(8_000.0)
+    assert summary["Lifetime_Tax_Rate"] == pytest.approx(8_000.0 / 48_000.0)
+    assert summary["Pre65_Lifetime_Tax_Rate"] == pytest.approx(8_000.0 / 48_000.0)
+    assert summary["Avg_Annual_Tax_Pct"] == pytest.approx(4_000.0 / 1_000_000.0)
+    assert summary["Pre65_Avg_Annual_Tax_Pct"] == pytest.approx(4_000.0 / 1_000_000.0)
 
 
 def test_summarize_tax_metrics_counts_subsidized_and_medicare_transition_year():
@@ -600,4 +626,34 @@ def test_add_tax_metrics_with_equity_ex_us():
     )
     assert "Taxable_Accounts_Balance" in enriched.columns
     assert float(enriched["Taxable_Accounts_Balance"].iloc[-1]) > 0
+
+
+def test_historical_tax_percentile_row_independent_quantiles():
+    from display import _build_historical_tax_percentile_row
+
+    # Create a DataFrame with known values for two metrics with opposite orders
+    df = pd.DataFrame({
+        "Metric_A": [0.10, 0.20, 0.30, 0.40, 0.50],
+        "Metric_B": [0.50, 0.40, 0.30, 0.20, 0.10],
+    })
+
+    row_a = _build_historical_tax_percentile_row(df, "Metric_A", "Test A", metric_kind="pct")
+    row_b = _build_historical_tax_percentile_row(df, "Metric_B", "Test B", metric_kind="pct")
+
+    # 50th percentile (median) should both be 30.0%
+    assert row_a["50th"] == "30.0%"
+    assert row_b["50th"] == "30.0%"
+    # 10th percentile for Metric_A is 14.0% (interpolated between 0.10 and 0.20)
+    # and Metric_B also has the same distribution, so its 10th percentile is also 14.0%
+    assert row_a["10th"] == row_b["10th"]
+    assert row_a["Mean"] == "30.0%"
+    assert row_b["Mean"] == "30.0%"
+
+    # Also test backward-compatibility call passing (sorted_df, results_df, ...)
+    dummy_sorted_df = pd.DataFrame()
+    row_legacy = _build_historical_tax_percentile_row(
+        dummy_sorted_df, df, "Metric_A", "Test Legacy", metric_kind="pct"
+    )
+    assert row_legacy["50th"] == "30.0%"
+
 

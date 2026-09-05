@@ -760,7 +760,7 @@ def add_tax_metrics_to_withdrawal_results(
                 annual_tax = float(funding["tax"]["total_tax"])
                 annual_aca = float(funding["tax"]["fpl_health_expense"])
                 annual_gross_draw = float(funding["gross_withdrawal"])
-                annual_tax_rate = annual_tax / annual_gross_draw if annual_gross_draw > 0.0 else 0.0
+                annual_tax_rate = (annual_tax + annual_aca) / annual_gross_draw if annual_gross_draw > 0.0 else 0.0
 
             for monthly_need in year_group["_spending"]:
                 if year_spending_total > 1e-9:
@@ -828,7 +828,7 @@ def summarize_tax_metrics_from_results(
     total_tax_and_aca = total_federal_tax + total_aca
     total_gross = float(pd.to_numeric(results_df.get(gross_col, 0.0), errors="coerce").fillna(0.0).sum())
 
-    lifetime_tax_rate = total_federal_tax / total_gross if total_gross > 0.0 else 0.0
+    lifetime_tax_rate = total_tax_and_aca / total_gross if total_gross > 0.0 else 0.0
 
     if initial_portfolio is None:
         if "Portfolio_Value" in results_df.columns:
@@ -860,9 +860,15 @@ def summarize_tax_metrics_from_results(
         ages = float(current_age) + months_elapsed / 12.0
         pre65_mask = ages < 65.0
         if pre65_mask.any():
-            pre65_tax_and_aca = float(
+            pre65_federal_tax = float(
                 pd.to_numeric(results_df.loc[pre65_mask, tax_col], errors="coerce").fillna(0.0).sum()
             )
+            pre65_aca = (
+                float(pd.to_numeric(results_df.loc[pre65_mask, aca_col], errors="coerce").fillna(0.0).sum())
+                if aca_col in results_df.columns
+                else 0.0
+            )
+            pre65_tax_and_aca = pre65_federal_tax + pre65_aca
             pre65_gross = float(
                 pd.to_numeric(results_df.loc[pre65_mask, gross_col], errors="coerce").fillna(0.0).sum()
             )
@@ -899,7 +905,8 @@ def summarize_tax_metrics_from_results(
     avg_actual_wd = float(pd.to_numeric(results_df[gross_col], errors="coerce").mean() * 12.0) if gross_col in results_df.columns and not results_df.empty else None
 
     return {
-        "Total_Tax_Paid": total_federal_tax,
+        "Total_Tax_Paid": total_tax_and_aca,
+        "Total_Federal_Tax": total_federal_tax,
         "Total_ACA_Surcharge": total_aca,
         "Total_Gross_Withdrawal": total_gross,
         "Lifetime_Tax_Rate": lifetime_tax_rate,
@@ -918,6 +925,7 @@ def summarize_tax_metrics_from_results(
 
 TAX_SUMMARY_METRIC_KEYS = (
     "Total_Tax_Paid",
+    "Total_Federal_Tax",
     "Total_ACA_Surcharge",
     "Total_Gross_Withdrawal",
     "Lifetime_Tax_Rate",

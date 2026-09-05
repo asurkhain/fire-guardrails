@@ -591,16 +591,28 @@ def render_simulation_results(
             annual_tax_data = results_df[["Date", rate_column, tax_column]].copy()
             annual_tax_data["Year"] = pd.to_datetime(annual_tax_data["Date"]).dt.year
             withdrawal_column = rate_column.replace("Tax_Rate", "Tax_Inclusive_Withdrawal")
+            surcharge_column = rate_column.replace("Tax_Rate", "ACA_Surcharge")
             annual_tax_data["Tax_Inclusive_Withdrawal"] = pd.to_numeric(
                 results_df.get(withdrawal_column, 0.0), errors="coerce"
             ).fillna(0.0)
             annual_tax_data[tax_column] = pd.to_numeric(annual_tax_data[tax_column], errors="coerce").fillna(0.0)
+            annual_tax_data[surcharge_column] = pd.to_numeric(
+                results_df.get(surcharge_column, 0.0), errors="coerce"
+            ).fillna(0.0)
+            annual_tax_data["Total_Tax_Paid"] = (
+                annual_tax_data[tax_column] + annual_tax_data[surcharge_column]
+            )
             annual_tax_data = annual_tax_data.groupby("Year", as_index=False).agg(
-                {tax_column: "sum", "Tax_Inclusive_Withdrawal": "sum"}
+                {
+                    tax_column: "sum",
+                    surcharge_column: "sum",
+                    "Total_Tax_Paid": "sum",
+                    "Tax_Inclusive_Withdrawal": "sum",
+                }
             )
             annual_tax_data["Tax_Rate"] = np.where(
                 annual_tax_data["Tax_Inclusive_Withdrawal"] > 0.0,
-                annual_tax_data[tax_column] / annual_tax_data["Tax_Inclusive_Withdrawal"],
+                annual_tax_data["Total_Tax_Paid"] / annual_tax_data["Tax_Inclusive_Withdrawal"],
                 0.0,
             )
             fig_tax_rate.add_trace(
@@ -611,7 +623,7 @@ def render_simulation_results(
                     name=name,
                     line=dict(color=color),
                     customdata=np.column_stack([
-                        annual_tax_data[tax_column],
+                        annual_tax_data["Total_Tax_Paid"],
                         annual_tax_data["Tax_Inclusive_Withdrawal"],
                     ]),
                     hovertemplate=(
@@ -1091,35 +1103,48 @@ def _fmt_historical_tax_percentile_value(
 
 
 def _build_historical_tax_percentile_row(
-    sorted_df: pd.DataFrame,
-    results_df: pd.DataFrame,
-    col_name: str,
-    label: str,
-    metric_kind: str = "pct",
+    *args,
+    **kwargs,
 ) -> dict:
-    """Build one tax metric row using the shared historical cohort ordering."""
+    """Build one tax metric row using independent percentiles for its values across historical runs."""
+    if len(args) >= 2 and isinstance(args[0], pd.DataFrame) and isinstance(args[1], pd.DataFrame):
+        # Backward compatibility for (sorted_df, results_df, col_name, label, metric_kind)
+        results_df = args[1]
+        col_name = args[2] if len(args) > 2 else kwargs.get("col_name")
+        label = args[3] if len(args) > 3 else kwargs.get("label")
+        metric_kind = args[4] if len(args) > 4 else kwargs.get("metric_kind", "pct")
+    elif args:
+        results_df = args[0]
+        col_name = args[1] if len(args) > 1 else kwargs.get("col_name")
+        label = args[2] if len(args) > 2 else kwargs.get("label")
+        metric_kind = args[3] if len(args) > 3 else kwargs.get("metric_kind", "pct")
+    else:
+        results_df = kwargs.get("results_df")
+        col_name = kwargs.get("col_name")
+        label = kwargs.get("label")
+        metric_kind = kwargs.get("metric_kind", "pct")
+
     row = {"Metric": label}
     quantile_cols = [f"{int(q * 100)}th" for q in _HISTORICAL_TAX_QUANTILES]
-    n_runs = len(sorted_df)
 
-    if col_name not in sorted_df.columns or n_runs == 0:
+    if results_df is None or results_df.empty or col_name not in results_df.columns:
+        for col_key in quantile_cols:
+            row[col_key] = "N/A"
+        row["Mean"] = "N/A"
+        return row
+
+    series = pd.to_numeric(results_df[col_name], errors="coerce").dropna()
+    if series.empty:
         for col_key in quantile_cols:
             row[col_key] = "N/A"
         row["Mean"] = "N/A"
         return row
 
     for q, col_key in zip(_HISTORICAL_TAX_QUANTILES, quantile_cols):
-        idx = int(q * (n_runs - 1))
-        row[col_key] = _fmt_historical_tax_percentile_value(
-            sorted_df.loc[idx, col_name],
-            metric_kind,
-        )
+        val = float(series.quantile(q))
+        row[col_key] = _fmt_historical_tax_percentile_value(val, metric_kind)
 
-    if col_name in results_df.columns:
-        mean_series = pd.to_numeric(results_df[col_name], errors="coerce").dropna()
-        mean_val = float(mean_series.mean()) if not mean_series.empty else np.nan
-    else:
-        mean_val = np.nan
+    mean_val = float(series.mean())
     row["Mean"] = _fmt_historical_tax_percentile_value(mean_val, metric_kind)
     return row
 
@@ -1881,8 +1906,7 @@ def render_historical_results(
     if has_tax_summary:
         st.markdown("**Historical Tax & ACA Efficiency Summary**")
         st.caption(
-            "Percentiles use the same historical retirement ordering as the spend-rate table: "
-            "worst to best by duration below initial, then minimum spending."
+            "Percentiles are calculated independently for each metric across all historical retirement periods."
         )
         tax_strategy_prefixes = [
             ("", "Guardrails"),
@@ -1897,7 +1921,6 @@ def render_historical_results(
                 row_label = f"{strategy_label} — {metric_label}"
                 tax_summary_rows.append(
                     _build_historical_tax_percentile_row(
-                        sorted_df,
                         results_df,
                         col_name,
                         row_label,
