@@ -703,4 +703,113 @@ def test_tax_metrics_track_all_account_type_balances():
     assert enriched["Taxable_Accounts_Balance"].iloc[0] < 100_000.0
 
 
+def test_add_tax_metrics_includes_withdrawal_breakdown_by_account():
+    accounts = [
+        {"account_type": "taxable", "asset_type": "equity", "cost_basis": 50_000.0, "total": 20_000.0},
+        {"account_type": "retirement post tax", "asset_type": "equity", "cost_basis": 15_000.0, "total": 15_000.0},
+        {"account_type": "retirement pretax", "asset_type": "equity", "cost_basis": 0.0, "total": 100_000.0},
+    ]
+
+    results = pd.DataFrame({
+        "Date": pd.date_range("2026-01-01", periods=6, freq="MS"),
+        "Withdrawal": [10_000.0] * 6,
+        "Total_Spending": [10_000.0] * 6,
+        "Fixed_SR_Withdrawal": [8_000.0] * 6,
+        "Fixed_SR_Total_Spending": [8_000.0] * 6,
+        "CAPE_Withdrawal": [9_000.0] * 6,
+        "CAPE_Total_Spending": [9_000.0] * 6,
+        "VPW_Withdrawal": [7_000.0] * 6,
+        "VPW_Total_Spending": [7_000.0] * 6,
+    })
+
+    enriched = add_tax_metrics_to_withdrawal_results(results, accounts, "single", 50)
+
+    # Check Guardrails columns
+    assert "Taxable_Withdrawal" in enriched.columns
+    assert "Pretax_Withdrawal" in enriched.columns
+    assert "Post_Tax_Withdrawal" in enriched.columns
+
+    # Check Strategy prefixes
+    for prefix in ("Fixed_", "CAPE_", "VPW_"):
+        assert f"{prefix}Taxable_Withdrawal" in enriched.columns
+        assert f"{prefix}Pretax_Withdrawal" in enriched.columns
+        assert f"{prefix}Post_Tax_Withdrawal" in enriched.columns
+
+    # Verify monthly sum matches total monthly gross draw for each month
+    total_funded_guardrail = (
+        enriched["Taxable_Withdrawal"]
+        + enriched["Pretax_Withdrawal"]
+        + enriched["Post_Tax_Withdrawal"]
+    )
+    # The sum across accounts should fund the gross withdrawal
+    for i in range(len(enriched)):
+        assert total_funded_guardrail.iloc[i] > 0
+        assert total_funded_guardrail.iloc[i] == pytest.approx(
+            enriched["Tax_Inclusive_Withdrawal"].iloc[i], abs=1e-3
+        )
+
+    # In month 1, taxable accounts have $20,000, so month 1 withdrawal ($10,000+ gross) comes from taxable
+    assert enriched["Taxable_Withdrawal"].iloc[0] > 0
+    assert enriched["Pretax_Withdrawal"].iloc[0] == 0.0
+
+
+def test_render_simulation_results_displays_withdrawal_breakdown_by_account():
+    from unittest.mock import MagicMock, patch
+    import display
+
+    accounts = [
+        {"account_type": "taxable", "asset_type": "equity", "cost_basis": 50_000.0, "total": 20_000.0},
+        {"account_type": "retirement post tax", "asset_type": "equity", "cost_basis": 15_000.0, "total": 15_000.0},
+        {"account_type": "retirement pretax", "asset_type": "equity", "cost_basis": 0.0, "total": 100_000.0},
+    ]
+    results = pd.DataFrame({
+        "Date": pd.date_range("2026-01-01", periods=6, freq="MS"),
+        "Withdrawal": [10_000.0] * 6,
+        "Total_Spending": [10_000.0] * 6,
+        "Portfolio_Value": [500_000.0] * 6,
+        "Guardrail_Success": [True] * 6,
+        "Upper_Guardrail": [600_000.0] * 6,
+        "Lower_Guardrail": [400_000.0] * 6,
+        "Target_Spending_Rate": [0.04] * 6,
+        "Initial_Target_Rate": [0.04] * 6,
+        "Guardrail_Hit": [0] * 6,
+        "CAPE_Withdrawal": [9_000.0] * 6,
+        "CAPE_Total_Spending": [9_000.0] * 6,
+        "CAPE_Value": [480_000.0] * 6,
+    })
+    enriched = add_tax_metrics_to_withdrawal_results(results, accounts, "single", 50)
+
+    # Test Guardrail overlay
+    with patch("streamlit.plotly_chart") as mock_chart, \
+         patch("streamlit.selectbox", return_value="Guardrail Portfolio Value"), \
+         patch("streamlit.checkbox", return_value=True), \
+         patch("streamlit.columns", return_value=[MagicMock(), MagicMock()]), \
+         patch("streamlit.table"), \
+         patch("streamlit.markdown"), \
+         patch("streamlit.caption"), \
+         patch("streamlit.info"):
+        display.render_simulation_results(enriched)
+        charts = [c.args[0] for c in mock_chart.call_args_list if hasattr(c.args[0].layout, "title") and c.args[0].layout.title]
+        chart_titles = [c.layout.title.text for c in charts]
+        assert "Withdrawal Breakdown by Account (Guardrail)" in chart_titles
+        wd_chart = [c for c in charts if c.layout.title.text == "Withdrawal Breakdown by Account (Guardrail)"][0]
+        assert wd_chart.layout.xaxis.title.text == "Year"
+        assert wd_chart.layout.yaxis.title.text == "Annual Withdrawal ($)"
+
+    # Test CAPE overlay
+    with patch("streamlit.plotly_chart") as mock_chart, \
+         patch("streamlit.selectbox", return_value="Value w/CAPE"), \
+         patch("streamlit.checkbox", return_value=True), \
+         patch("streamlit.columns", return_value=[MagicMock(), MagicMock()]), \
+         patch("streamlit.table"), \
+         patch("streamlit.markdown"), \
+         patch("streamlit.caption"), \
+         patch("streamlit.info"):
+        display.render_simulation_results(enriched)
+        chart_titles = [c.args[0].layout.title.text for c in mock_chart.call_args_list if hasattr(c.args[0].layout, "title") and c.args[0].layout.title]
+        assert "Withdrawal Breakdown by Account (Value w/CAPE)" in chart_titles
+
+
+
+
 

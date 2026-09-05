@@ -177,24 +177,36 @@ def render_simulation_results(
             "taxable_col": "Taxable_Accounts_Balance",
             "post_tax_col": "Post_Tax_Accounts_Balance",
             "pretax_col": "Pretax_Accounts_Balance",
+            "taxable_wd_col": "Taxable_Withdrawal",
+            "post_tax_wd_col": "Post_Tax_Withdrawal",
+            "pretax_wd_col": "Pretax_Withdrawal",
         },
         "Value w/Fixed SR": {
             "value_col": "Fixed_SR_Value",
             "taxable_col": "Fixed_Taxable_Accounts_Balance",
             "post_tax_col": "Fixed_Post_Tax_Accounts_Balance",
             "pretax_col": "Fixed_Pretax_Accounts_Balance",
+            "taxable_wd_col": "Fixed_Taxable_Withdrawal",
+            "post_tax_wd_col": "Fixed_Post_Tax_Withdrawal",
+            "pretax_wd_col": "Fixed_Pretax_Withdrawal",
         },
         "Value w/CAPE": {
             "value_col": "CAPE_Value",
             "taxable_col": "CAPE_Taxable_Accounts_Balance",
             "post_tax_col": "CAPE_Post_Tax_Accounts_Balance",
             "pretax_col": "CAPE_Pretax_Accounts_Balance",
+            "taxable_wd_col": "CAPE_Taxable_Withdrawal",
+            "post_tax_wd_col": "CAPE_Post_Tax_Withdrawal",
+            "pretax_wd_col": "CAPE_Pretax_Withdrawal",
         },
         "Value w/VPW": {
             "value_col": "VPW_Value",
             "taxable_col": "VPW_Taxable_Accounts_Balance",
             "post_tax_col": "VPW_Post_Tax_Accounts_Balance",
             "pretax_col": "VPW_Pretax_Accounts_Balance",
+            "taxable_wd_col": "VPW_Taxable_Withdrawal",
+            "post_tax_wd_col": "VPW_Post_Tax_Withdrawal",
+            "pretax_wd_col": "VPW_Pretax_Withdrawal",
         },
     }
 
@@ -856,55 +868,84 @@ def render_simulation_results(
             po_col = active_cfg["post_tax_col"]
             pr_col = active_cfg["pretax_col"]
 
-            if t_col in results_df.columns:
-                fig_accounts.add_trace(
+
+            t_wd_col = active_cfg.get("taxable_wd_col")
+            po_wd_col = active_cfg.get("post_tax_wd_col")
+            pr_wd_col = active_cfg.get("pretax_wd_col")
+
+            has_wd_breakdown = any(
+                col and col in results_df.columns
+                for col in [t_wd_col, po_wd_col, pr_wd_col]
+            )
+            if has_wd_breakdown:
+                annual_wd = pd.DataFrame({
+                    "Year": pd.to_datetime(results_df["Date"]).dt.year,
+                    "Taxable": pd.to_numeric(results_df[t_wd_col], errors="coerce").fillna(0.0) if t_wd_col and t_wd_col in results_df.columns else 0.0,
+                    "PostTax": pd.to_numeric(results_df[po_wd_col], errors="coerce").fillna(0.0) if po_wd_col and po_wd_col in results_df.columns else 0.0,
+                    "Pretax": pd.to_numeric(results_df[pr_wd_col], errors="coerce").fillna(0.0) if pr_wd_col and pr_wd_col in results_df.columns else 0.0,
+                }).groupby("Year", as_index=False).sum()
+
+                fig_withdrawals = go.Figure()
+                fig_withdrawals.add_trace(
                     go.Scatter(
-                        x=results_df["Date"],
-                        y=pd.to_numeric(results_df[t_col], errors="coerce").fillna(0.0),
+                        x=annual_wd["Year"],
+                        y=annual_wd["Taxable"],
                         mode="lines",
-                        stackgroup="account_balances_bottom",
+                        stackgroup="account_withdrawals_bottom",
                         name="Taxable Accounts",
                         line=dict(width=0.5, color="rgba(46, 204, 113, 0.8)"),
                         fillcolor="rgba(46, 204, 113, 0.35)",
                         hovertemplate="<b>%{fullData.name}</b>: $%{y:,.0f}<extra></extra>",
                     )
                 )
-            if po_col in results_df.columns:
-                fig_accounts.add_trace(
+                fig_withdrawals.add_trace(
                     go.Scatter(
-                        x=results_df["Date"],
-                        y=pd.to_numeric(results_df[po_col], errors="coerce").fillna(0.0),
+                        x=annual_wd["Year"],
+                        y=annual_wd["PostTax"],
                         mode="lines",
-                        stackgroup="account_balances_bottom",
+                        stackgroup="account_withdrawals_bottom",
                         name="Post-Tax Accounts",
                         line=dict(width=0.5, color="rgba(155, 89, 182, 0.8)"),
                         fillcolor="rgba(155, 89, 182, 0.35)",
                         hovertemplate="<b>%{fullData.name}</b>: $%{y:,.0f}<extra></extra>",
                     )
                 )
-            if pr_col in results_df.columns:
-                fig_accounts.add_trace(
+                fig_withdrawals.add_trace(
                     go.Scatter(
-                        x=results_df["Date"],
-                        y=pd.to_numeric(results_df[pr_col], errors="coerce").fillna(0.0),
+                        x=annual_wd["Year"],
+                        y=annual_wd["Pretax"],
                         mode="lines",
-                        stackgroup="account_balances_bottom",
+                        stackgroup="account_withdrawals_bottom",
                         name="Pre-Tax Accounts",
                         line=dict(width=0.5, color="rgba(243, 156, 18, 0.8)"),
                         fillcolor="rgba(243, 156, 18, 0.35)",
                         hovertemplate="<b>%{fullData.name}</b>: $%{y:,.0f}<extra></extra>",
                     )
                 )
-            fig_accounts.update_layout(
-                title=f"Account Balances Over Time ({strat_label})",
-                xaxis_title="Date",
-                yaxis_title="Account Balance ($)",
-                yaxis=dict(tickprefix="$", tickformat=",.0f", rangemode="tozero"),
-                hovermode="x unified",
-                height=360,
-                margin=dict(l=10, r=10, t=60, b=40),
-            )
-            st.plotly_chart(fig_accounts, use_container_width=True, config={"scrollZoom": False})
+
+                medicare_year = None
+                if current_age is not None and "Date" in results_df.columns:
+                    start_year = int(pd.to_datetime(results_df["Date"]).iloc[0].year)
+                    medicare_year = start_year + max(0, 65 - int(current_age))
+                if medicare_year is not None and not annual_wd.empty and medicare_year <= int(annual_wd["Year"].max()):
+                    fig_withdrawals.add_vline(
+                        x=medicare_year,
+                        line_dash="dash",
+                        line_color="#444444",
+                        annotation_text="Age 65 (Medicare)",
+                        annotation_position="top right",
+                    )
+
+                fig_withdrawals.update_layout(
+                    title=f"Withdrawal Breakdown by Account ({strat_label})",
+                    xaxis_title="Year",
+                    yaxis_title="Annual Withdrawal ($)",
+                    yaxis=dict(tickprefix="$", tickformat=",.0f", rangemode="tozero"),
+                    hovermode="x unified",
+                    height=360,
+                    margin=dict(l=10, r=10, t=60, b=40),
+                )
+                st.plotly_chart(fig_withdrawals, use_container_width=True, config={"scrollZoom": False})
 
 
     final_summary_rows = [

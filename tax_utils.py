@@ -738,6 +738,9 @@ def add_tax_metrics_to_withdrawal_results(
         taxable_balances: list[float] = []
         pretax_balances: list[float] = []
         post_tax_balances: list[float] = []
+        taxable_withdrawals: list[float] = []
+        pretax_withdrawals: list[float] = []
+        post_tax_withdrawals: list[float] = []
         if spending_column in enriched.columns:
             if "Net_Cashflow" in enriched.columns:
                 cashflow = pd.to_numeric(enriched["Net_Cashflow"], errors="coerce").fillna(0.0)
@@ -803,7 +806,18 @@ def add_tax_metrics_to_withdrawal_results(
             for idx in year_group["_orig_idx"]:
                 m_spend = float(spending_needs.iloc[idx])
                 m_gross = m_spend * gross_factor
-                working_accounts = allocate_account_withdrawal(working_accounts, m_gross)["accounts"]
+                alloc = allocate_account_withdrawal(working_accounts, m_gross)
+                working_accounts = alloc["accounts"]
+                txs = alloc.get("transactions", [])
+                taxable_withdrawals.append(
+                    sum(float(t["amount"]) for t in txs if t.get("account_type") == "taxable")
+                )
+                pretax_withdrawals.append(
+                    sum(float(t["amount"]) for t in txs if t.get("account_type") == "retirement_pretax")
+                )
+                post_tax_withdrawals.append(
+                    sum(float(t["amount"]) for t in txs if t.get("account_type") == "retirement_post_tax")
+                )
                 s_ret = float(stock_returns[idx])
                 b_ret = float(bond_returns[idx])
                 ex_us_ret = float(ex_us_returns[idx])
@@ -829,10 +843,16 @@ def add_tax_metrics_to_withdrawal_results(
         enriched[f"{prefix}Taxable_Accounts_Balance"] = taxable_balances
         enriched[f"{prefix}Pretax_Accounts_Balance"] = pretax_balances
         enriched[f"{prefix}Post_Tax_Accounts_Balance"] = post_tax_balances
+        enriched[f"{prefix}Taxable_Withdrawal"] = taxable_withdrawals
+        enriched[f"{prefix}Pretax_Withdrawal"] = pretax_withdrawals
+        enriched[f"{prefix}Post_Tax_Withdrawal"] = post_tax_withdrawals
         if prefix == "":
             enriched["Taxable_Accounts_Balance"] = taxable_balances
             enriched["Pretax_Accounts_Balance"] = pretax_balances
             enriched["Post_Tax_Accounts_Balance"] = post_tax_balances
+            enriched["Taxable_Withdrawal"] = taxable_withdrawals
+            enriched["Pretax_Withdrawal"] = pretax_withdrawals
+            enriched["Post_Tax_Withdrawal"] = post_tax_withdrawals
 
     return enriched
 
