@@ -234,6 +234,8 @@ def test_tax_metrics_track_aca_surcharge_separately_from_regular_tax():
     enriched = add_tax_metrics_to_withdrawal_results(results, accounts, "single", 42)
 
     assert enriched["ACA_Surcharge"].sum() == pytest.approx(8_000)
+    expected_rate = (enriched["Tax_Paid"].iloc[0] + enriched["ACA_Surcharge"].iloc[0]) / enriched["Tax_Inclusive_Withdrawal"].iloc[0]
+    assert enriched["Tax_Rate"].iloc[0] == pytest.approx(expected_rate)
 
 
 def test_funding_grosses_up_account_draw_for_tax():
@@ -399,14 +401,38 @@ def test_summarize_tax_metrics_splits_federal_tax_and_aca_surcharge():
 
     summary = summarize_tax_metrics_from_results(results, initial_portfolio=1_000_000, current_age=42)
 
-    assert summary["Total_Tax_Paid"] == pytest.approx(8_000.0)
+    assert summary["Total_Tax_Paid"] == pytest.approx(10_000.0)
+    assert summary["Total_Federal_Tax"] == pytest.approx(8_000.0)
     assert summary["Total_ACA_Surcharge"] == pytest.approx(2_000.0)
     assert summary["Total_Gross_Withdrawal"] == pytest.approx(40_000.0)
-    assert summary["Lifetime_Tax_Rate"] == pytest.approx(0.20)
-    assert summary["Pre65_Lifetime_Tax_Rate"] == pytest.approx(0.20)
+    assert summary["Lifetime_Tax_Rate"] == pytest.approx(0.25)
+    assert summary["Pre65_Lifetime_Tax_Rate"] == pytest.approx(0.25)
     assert summary["Avg_Annual_Tax_Pct"] == pytest.approx(0.005)
+    assert summary["Pre65_Avg_Annual_Tax_Pct"] == pytest.approx(0.005)
     assert summary["Pre65_Cliff_Years"] == 2
     assert summary["Pre65_Subsidized_Years"] == 0
+
+
+def test_tax_metrics_include_aca_surcharge_when_federal_tax_is_zero():
+    # Scenario where federal income tax is $0 but ACA surcharge is paid
+    results = pd.DataFrame({
+        "Tax_Paid": [0.0, 0.0],
+        "ACA_Surcharge": [4_000.0, 4_000.0],
+        "Tax_Inclusive_Withdrawal": [24_000.0, 24_000.0],
+        "Portfolio_Value": [900_000.0, 880_000.0],
+        "Withdrawal": [20_000.0, 20_000.0],
+        "Date": pd.date_range("2026-01-01", periods=2, freq="YS"),
+    })
+
+    summary = summarize_tax_metrics_from_results(results, initial_portfolio=1_000_000, current_age=50)
+
+    assert summary["Total_Tax_Paid"] == pytest.approx(8_000.0)
+    assert summary["Total_Federal_Tax"] == pytest.approx(0.0)
+    assert summary["Total_ACA_Surcharge"] == pytest.approx(8_000.0)
+    assert summary["Lifetime_Tax_Rate"] == pytest.approx(8_000.0 / 48_000.0)
+    assert summary["Pre65_Lifetime_Tax_Rate"] == pytest.approx(8_000.0 / 48_000.0)
+    assert summary["Avg_Annual_Tax_Pct"] == pytest.approx(4_000.0 / 1_000_000.0)
+    assert summary["Pre65_Avg_Annual_Tax_Pct"] == pytest.approx(4_000.0 / 1_000_000.0)
 
 
 def test_summarize_tax_metrics_counts_subsidized_and_medicare_transition_year():
@@ -600,4 +626,223 @@ def test_add_tax_metrics_with_equity_ex_us():
     )
     assert "Taxable_Accounts_Balance" in enriched.columns
     assert float(enriched["Taxable_Accounts_Balance"].iloc[-1]) > 0
+
+
+def test_historical_tax_percentile_row_independent_quantiles():
+    from display import _build_historical_tax_percentile_row
+
+    # Create a DataFrame with known values for two metrics with opposite orders
+    df = pd.DataFrame({
+        "Metric_A": [0.10, 0.20, 0.30, 0.40, 0.50],
+        "Metric_B": [0.50, 0.40, 0.30, 0.20, 0.10],
+    })
+
+    row_a = _build_historical_tax_percentile_row(df, "Metric_A", "Test A", metric_kind="pct")
+    row_b = _build_historical_tax_percentile_row(df, "Metric_B", "Test B", metric_kind="pct")
+
+    # 50th percentile (median) should both be 30.0%
+    assert row_a["50th"] == "30.0%"
+    assert row_b["50th"] == "30.0%"
+    # 10th percentile for Metric_A is 14.0% (interpolated between 0.10 and 0.20)
+    # and Metric_B also has the same distribution, so its 10th percentile is also 14.0%
+    assert row_a["10th"] == row_b["10th"]
+    assert row_a["Mean"] == "30.0%"
+    assert row_b["Mean"] == "30.0%"
+
+    # Also test backward-compatibility call passing (sorted_df, results_df, ...)
+    dummy_sorted_df = pd.DataFrame()
+    row_legacy = _build_historical_tax_percentile_row(
+        dummy_sorted_df, df, "Metric_A", "Test Legacy", metric_kind="pct"
+    )
+    assert row_legacy["50th"] == "30.0%"
+
+
+def test_tax_metrics_track_all_account_type_balances():
+    from tax_utils import (
+        _pretax_account_balance,
+        _post_tax_account_balance,
+        _taxable_account_balance,
+        normalize_accounts,
+    )
+
+    accounts = [
+        {"account_type": "taxable", "asset_type": "equity", "cost_basis": 50_000.0, "total": 100_000.0},
+        {"account_type": "retirement pretax", "asset_type": "equity", "cost_basis": 0.0, "total": 300_000.0},
+        {"account_type": "retirement post tax", "asset_type": "equity", "cost_basis": 200_000.0, "total": 200_000.0},
+    ]
+    norm = normalize_accounts(accounts)
+    assert _taxable_account_balance(norm) == 100_000.0
+    assert _pretax_account_balance(norm) == 300_000.0
+    assert _post_tax_account_balance(norm) == 200_000.0
+
+    results = pd.DataFrame({
+        "Date": pd.date_range("2020-01-01", periods=12, freq="MS"),
+        "Withdrawal": [5_000.0] * 12,
+        "Total_Spending": [5_000.0] * 12,
+        "Fixed_SR_Withdrawal": [4_000.0] * 12,
+        "Fixed_SR_Total_Spending": [4_000.0] * 12,
+    })
+
+    enriched = add_tax_metrics_to_withdrawal_results(results, accounts, "single", 45)
+
+    # Check Guardrail account balance columns
+    assert "Taxable_Accounts_Balance" in enriched.columns
+    assert "Pretax_Accounts_Balance" in enriched.columns
+    assert "Post_Tax_Accounts_Balance" in enriched.columns
+    assert len(enriched["Pretax_Accounts_Balance"]) == 12
+    assert len(enriched["Post_Tax_Accounts_Balance"]) == 12
+
+    # Check Fixed SR account balance columns
+    assert "Fixed_Taxable_Accounts_Balance" in enriched.columns
+    assert "Fixed_Pretax_Accounts_Balance" in enriched.columns
+    assert "Fixed_Post_Tax_Accounts_Balance" in enriched.columns
+
+    # Taxable is drawn first, so pretax and post-tax should remain intact while taxable is being drawn down
+    assert enriched["Pretax_Accounts_Balance"].iloc[0] == 300_000.0
+    assert enriched["Post_Tax_Accounts_Balance"].iloc[0] == 200_000.0
+    assert enriched["Taxable_Accounts_Balance"].iloc[0] < 100_000.0
+
+
+def test_add_tax_metrics_includes_withdrawal_breakdown_by_account():
+    accounts = [
+        {"account_type": "taxable", "asset_type": "equity", "cost_basis": 50_000.0, "total": 20_000.0},
+        {"account_type": "retirement post tax", "asset_type": "equity", "cost_basis": 15_000.0, "total": 15_000.0},
+        {"account_type": "retirement pretax", "asset_type": "equity", "cost_basis": 0.0, "total": 100_000.0},
+    ]
+
+    results = pd.DataFrame({
+        "Date": pd.date_range("2026-01-01", periods=6, freq="MS"),
+        "Withdrawal": [10_000.0] * 6,
+        "Total_Spending": [10_000.0] * 6,
+        "Fixed_SR_Withdrawal": [8_000.0] * 6,
+        "Fixed_SR_Total_Spending": [8_000.0] * 6,
+        "CAPE_Withdrawal": [9_000.0] * 6,
+        "CAPE_Total_Spending": [9_000.0] * 6,
+        "VPW_Withdrawal": [7_000.0] * 6,
+        "VPW_Total_Spending": [7_000.0] * 6,
+    })
+
+    enriched = add_tax_metrics_to_withdrawal_results(results, accounts, "single", 50)
+
+    # Check Guardrails columns
+    assert "Taxable_Withdrawal" in enriched.columns
+    assert "Pretax_Withdrawal" in enriched.columns
+    assert "Post_Tax_Withdrawal" in enriched.columns
+
+    # Check Strategy prefixes
+    for prefix in ("Fixed_", "CAPE_", "VPW_"):
+        assert f"{prefix}Taxable_Withdrawal" in enriched.columns
+        assert f"{prefix}Pretax_Withdrawal" in enriched.columns
+        assert f"{prefix}Post_Tax_Withdrawal" in enriched.columns
+
+    # Verify monthly sum matches total monthly gross draw for each month
+    total_funded_guardrail = (
+        enriched["Taxable_Withdrawal"]
+        + enriched["Pretax_Withdrawal"]
+        + enriched["Post_Tax_Withdrawal"]
+    )
+    # The sum across accounts should fund the gross withdrawal
+    for i in range(len(enriched)):
+        assert total_funded_guardrail.iloc[i] > 0
+        assert total_funded_guardrail.iloc[i] == pytest.approx(
+            enriched["Tax_Inclusive_Withdrawal"].iloc[i], abs=1e-3
+        )
+
+    # In month 1, taxable accounts have $20,000, so month 1 withdrawal ($10,000+ gross) comes from taxable
+    assert enriched["Taxable_Withdrawal"].iloc[0] > 0
+    assert enriched["Pretax_Withdrawal"].iloc[0] == 0.0
+
+
+def test_render_simulation_results_displays_withdrawal_breakdown_by_account():
+    from unittest.mock import MagicMock, patch
+    import display
+
+    accounts = [
+        {"account_type": "taxable", "asset_type": "equity", "cost_basis": 50_000.0, "total": 20_000.0},
+        {"account_type": "retirement post tax", "asset_type": "equity", "cost_basis": 15_000.0, "total": 15_000.0},
+        {"account_type": "retirement pretax", "asset_type": "equity", "cost_basis": 0.0, "total": 100_000.0},
+    ]
+    results = pd.DataFrame({
+        "Date": pd.date_range("2026-01-01", periods=6, freq="MS"),
+        "Withdrawal": [10_000.0] * 6,
+        "Total_Spending": [10_000.0] * 6,
+        "Portfolio_Value": [500_000.0] * 6,
+        "Guardrail_Success": [True] * 6,
+        "Upper_Guardrail": [600_000.0] * 6,
+        "Lower_Guardrail": [400_000.0] * 6,
+        "Target_Spending_Rate": [0.04] * 6,
+        "Initial_Target_Rate": [0.04] * 6,
+        "Guardrail_Hit": [0] * 6,
+        "CAPE_Withdrawal": [9_000.0] * 6,
+        "CAPE_Total_Spending": [9_000.0] * 6,
+        "CAPE_Value": [480_000.0] * 6,
+    })
+    enriched = add_tax_metrics_to_withdrawal_results(results, accounts, "single", 50)
+
+    # Test Guardrail overlay
+    with patch("streamlit.plotly_chart") as mock_chart, \
+         patch("streamlit.selectbox", return_value="Guardrail Portfolio Value"), \
+         patch("streamlit.checkbox", return_value=True), \
+         patch("streamlit.columns", return_value=[MagicMock(), MagicMock()]), \
+         patch("streamlit.table"), \
+         patch("streamlit.markdown"), \
+         patch("streamlit.caption"), \
+         patch("streamlit.info"):
+        display.render_simulation_results(enriched)
+        charts = [c.args[0] for c in mock_chart.call_args_list if hasattr(c.args[0].layout, "title") and c.args[0].layout.title]
+        chart_titles = [c.layout.title.text for c in charts]
+        assert "Withdrawal Breakdown by Account (Guardrail)" in chart_titles
+        wd_chart = [c for c in charts if c.layout.title.text == "Withdrawal Breakdown by Account (Guardrail)"][0]
+        assert wd_chart.layout.xaxis.title.text == "Year"
+        assert wd_chart.layout.yaxis.title.text == "Annual Withdrawal ($)"
+
+    # Test CAPE overlay
+    with patch("streamlit.plotly_chart") as mock_chart, \
+         patch("streamlit.selectbox", return_value="Value w/CAPE"), \
+         patch("streamlit.checkbox", return_value=True), \
+         patch("streamlit.columns", return_value=[MagicMock(), MagicMock()]), \
+         patch("streamlit.table"), \
+         patch("streamlit.markdown"), \
+         patch("streamlit.caption"), \
+         patch("streamlit.info"):
+        display.render_simulation_results(enriched)
+        charts = [c.args[0] for c in mock_chart.call_args_list if hasattr(c.args[0].layout, "title") and c.args[0].layout.title]
+        chart_titles = [c.layout.title.text for c in charts]
+        assert "Withdrawal Breakdown by Account (Value w/CAPE)" in chart_titles
+
+
+def test_account_balances_timing_and_depletion_zeroing():
+    accounts = [
+        {"account_type": "taxable", "asset_type": "equity", "cost_basis": 100_000.0, "total": 100_000.0},
+    ]
+    market_data = pd.DataFrame({
+        "Date": pd.date_range("2026-01-01", periods=4, freq="MS"),
+        "Real Total Return Price": [100.0, 50.0, 150.0, 200.0],  # 50% drop in month 0
+        "Real Total Bond Returns": [100.0, 100.0, 100.0, 100.0],
+    })
+    results = pd.DataFrame({
+        "Date": pd.date_range("2026-01-01", periods=4, freq="MS"),
+        "Withdrawal": [10_000.0, 10_000.0, 0.0, 0.0],
+        "Total_Spending": [10_000.0, 10_000.0, 0.0, 0.0],
+        "Portfolio_Value": [90_000.0, 35_000.0, 0.0, 0.0],  # Depletes in month 2
+    })
+
+    enriched = add_tax_metrics_to_withdrawal_results(
+        results, accounts, "single", 50, market_data=market_data
+    )
+
+    # Month 0: account balance should be recorded BEFORE month 0's market return (100k - withdrawal)
+    # rather than having the 50% drop applied immediately to month 0
+    m0_taxable = enriched["Taxable_Accounts_Balance"].iloc[0]
+    m0_gross = enriched["Tax_Inclusive_Withdrawal"].iloc[0]
+    assert m0_taxable == pytest.approx(100_000.0 - m0_gross, abs=1e-3)
+
+    # When Portfolio_Value is 0 (depleted), account balances must be 0 and not compound with market returns
+    assert enriched["Taxable_Accounts_Balance"].iloc[2] == 0.0
+    assert enriched["Taxable_Accounts_Balance"].iloc[3] == 0.0
+
+
+
+
+
 

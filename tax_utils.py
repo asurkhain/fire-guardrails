@@ -126,6 +126,26 @@ def _taxable_account_balance(accounts: Iterable[PortfolioAccount]) -> float:
     )
 
 
+def _pretax_account_balance(accounts: Iterable[PortfolioAccount]) -> float:
+    """Return the total balance across all pre-tax retirement accounts."""
+
+    return sum(
+        float(account.total)
+        for account in accounts
+        if account.account_type == "retirement_pretax"
+    )
+
+
+def _post_tax_account_balance(accounts: Iterable[PortfolioAccount]) -> float:
+    """Return the total balance across all post-tax retirement accounts."""
+
+    return sum(
+        float(account.total)
+        for account in accounts
+        if account.account_type == "retirement_post_tax"
+    )
+
+
 def settle_taxable_bond_gains(
     accounts: Iterable[PortfolioAccount | Mapping[str, Any]],
 ) -> dict[str, Any]:
@@ -715,13 +735,17 @@ def add_tax_metrics_to_withdrawal_results(
         aca_surcharges: list[float] = []
         gross_draws: list[float] = []
         tax_rates: list[float] = []
-        taxable_balances: list[float] | None = [] if prefix == "" else None
-        track_taxable_balances = (
-            prefix == ""
-            and _taxable_account_balance(working_accounts) > 1e-9
-        )
+        taxable_balances: list[float] = []
+        pretax_balances: list[float] = []
+        post_tax_balances: list[float] = []
+        taxable_withdrawals: list[float] = []
+        pretax_withdrawals: list[float] = []
+        post_tax_withdrawals: list[float] = []
         if spending_column in enriched.columns:
-            cashflow = pd.to_numeric(enriched.get("Net_Cashflow", 0.0), errors="coerce").fillna(0.0)
+            if "Net_Cashflow" in enriched.columns:
+                cashflow = pd.to_numeric(enriched["Net_Cashflow"], errors="coerce").fillna(0.0)
+            else:
+                cashflow = pd.Series(0.0, index=enriched.index)
             spending_needs = (pd.to_numeric(enriched[spending_column], errors="coerce").fillna(0.0) - cashflow).clip(lower=0.0)
         else:
             cashflow = pd.Series(0.0, index=enriched.index)
@@ -760,7 +784,7 @@ def add_tax_metrics_to_withdrawal_results(
                 annual_tax = float(funding["tax"]["total_tax"])
                 annual_aca = float(funding["tax"]["fpl_health_expense"])
                 annual_gross_draw = float(funding["gross_withdrawal"])
-                annual_tax_rate = annual_tax / annual_gross_draw if annual_gross_draw > 0.0 else 0.0
+                annual_tax_rate = (annual_tax + annual_aca) / annual_gross_draw if annual_gross_draw > 0.0 else 0.0
 
             for monthly_need in year_group["_spending"]:
                 if year_spending_total > 1e-9:
@@ -779,33 +803,77 @@ def add_tax_metrics_to_withdrawal_results(
 
             # Monthly simulation of accounts
             gross_factor = annual_gross_draw / year_spending_total if year_spending_total > 0.0 else 1.0
+            val_col = {
+                "": "Portfolio_Value",
+                "Fixed_": "Fixed_SR_Value",
+                "CAPE_": "CAPE_Value",
+                "VPW_": "VPW_Value",
+            }.get(prefix, "Portfolio_Value")
             for idx in year_group["_orig_idx"]:
-                m_spend = float(spending_needs.iloc[idx])
-                m_gross = m_spend * gross_factor
-                working_accounts = allocate_account_withdrawal(working_accounts, m_gross)["accounts"]
-                s_ret = float(stock_returns[idx])
-                b_ret = float(bond_returns[idx])
-                ex_us_ret = float(ex_us_returns[idx])
-                for acc in working_accounts:
-                    if acc.asset_type == "equity":
-                        acc.total *= s_ret
-                    elif acc.asset_type == "equity ex-US":
-                        acc.total *= ex_us_ret
-                    else:
-                        acc.total *= b_ret
+                is_strat_depleted = (
+                    val_col in enriched.columns
+                    and float(enriched[val_col].iloc[idx]) <= 1e-9
+                ) or all(acc.total <= 1e-9 for acc in working_accounts)
 
-                if track_taxable_balances and taxable_balances is not None:
+                if is_strat_depleted:
+                    for acc in working_accounts:
+                        acc.total = 0.0
+                        acc.cost_basis = 0.0
+                    taxable_withdrawals.append(0.0)
+                    pretax_withdrawals.append(0.0)
+                    post_tax_withdrawals.append(0.0)
+                    taxable_balances.append(0.0)
+                    pretax_balances.append(0.0)
+                    post_tax_balances.append(0.0)
+                else:
+                    m_spend = float(spending_needs.iloc[idx])
+                    m_gross = m_spend * gross_factor
+                    alloc = allocate_account_withdrawal(working_accounts, m_gross)
+                    working_accounts = alloc["accounts"]
+                    txs = alloc.get("transactions", [])
+                    taxable_withdrawals.append(
+                        sum(float(t["amount"]) for t in txs if t.get("account_type") == "taxable")
+                    )
+                    pretax_withdrawals.append(
+                        sum(float(t["amount"]) for t in txs if t.get("account_type") == "retirement_pretax")
+                    )
+                    post_tax_withdrawals.append(
+                        sum(float(t["amount"]) for t in txs if t.get("account_type") == "retirement_post_tax")
+                    )
+
+                    # Record account balances after withdrawal, before market returns
+                    # to align with Portfolio_Value timing
                     taxable_balances.append(_taxable_account_balance(working_accounts))
+                    pretax_balances.append(_pretax_account_balance(working_accounts))
+                    post_tax_balances.append(_post_tax_account_balance(working_accounts))
 
-            if target_stock_pct is not None:
+                    # Apply market returns for remaining balance into next month
+                    if idx < len(enriched) - 1:
+                        s_ret = float(stock_returns[idx])
+                        b_ret = float(bond_returns[idx])
+                        ex_us_ret = float(ex_us_returns[idx])
+                        for acc in working_accounts:
+                            if acc.asset_type == "equity":
+                                acc.total *= s_ret
+                            elif acc.asset_type == "equity ex-US":
+                                acc.total *= ex_us_ret
+                            else:
+                                acc.total *= b_ret
+
+            if target_stock_pct is not None and not is_strat_depleted:
                 working_accounts = rebalance_retirement_accounts(working_accounts, target_stock_pct)["accounts"]
 
         enriched[f"{prefix}Tax_Paid"] = taxes
         enriched[f"{prefix}ACA_Surcharge"] = aca_surcharges
         enriched[f"{prefix}Tax_Inclusive_Withdrawal"] = gross_draws
         enriched[f"{prefix}Tax_Rate"] = tax_rates
-        if track_taxable_balances and taxable_balances is not None:
-            enriched["Taxable_Accounts_Balance"] = taxable_balances
+        enriched[f"{prefix}Taxable_Accounts_Balance"] = taxable_balances
+        enriched[f"{prefix}Pretax_Accounts_Balance"] = pretax_balances
+        enriched[f"{prefix}Post_Tax_Accounts_Balance"] = post_tax_balances
+        enriched[f"{prefix}Taxable_Withdrawal"] = taxable_withdrawals
+        enriched[f"{prefix}Pretax_Withdrawal"] = pretax_withdrawals
+        enriched[f"{prefix}Post_Tax_Withdrawal"] = post_tax_withdrawals
+
     return enriched
 
 
@@ -828,7 +896,7 @@ def summarize_tax_metrics_from_results(
     total_tax_and_aca = total_federal_tax + total_aca
     total_gross = float(pd.to_numeric(results_df.get(gross_col, 0.0), errors="coerce").fillna(0.0).sum())
 
-    lifetime_tax_rate = total_federal_tax / total_gross if total_gross > 0.0 else 0.0
+    lifetime_tax_rate = total_tax_and_aca / total_gross if total_gross > 0.0 else 0.0
 
     if initial_portfolio is None:
         if "Portfolio_Value" in results_df.columns:
@@ -860,9 +928,15 @@ def summarize_tax_metrics_from_results(
         ages = float(current_age) + months_elapsed / 12.0
         pre65_mask = ages < 65.0
         if pre65_mask.any():
-            pre65_tax_and_aca = float(
+            pre65_federal_tax = float(
                 pd.to_numeric(results_df.loc[pre65_mask, tax_col], errors="coerce").fillna(0.0).sum()
             )
+            pre65_aca = (
+                float(pd.to_numeric(results_df.loc[pre65_mask, aca_col], errors="coerce").fillna(0.0).sum())
+                if aca_col in results_df.columns
+                else 0.0
+            )
+            pre65_tax_and_aca = pre65_federal_tax + pre65_aca
             pre65_gross = float(
                 pd.to_numeric(results_df.loc[pre65_mask, gross_col], errors="coerce").fillna(0.0).sum()
             )
@@ -899,7 +973,8 @@ def summarize_tax_metrics_from_results(
     avg_actual_wd = float(pd.to_numeric(results_df[gross_col], errors="coerce").mean() * 12.0) if gross_col in results_df.columns and not results_df.empty else None
 
     return {
-        "Total_Tax_Paid": total_federal_tax,
+        "Total_Tax_Paid": total_tax_and_aca,
+        "Total_Federal_Tax": total_federal_tax,
         "Total_ACA_Surcharge": total_aca,
         "Total_Gross_Withdrawal": total_gross,
         "Lifetime_Tax_Rate": lifetime_tax_rate,
@@ -918,6 +993,7 @@ def summarize_tax_metrics_from_results(
 
 TAX_SUMMARY_METRIC_KEYS = (
     "Total_Tax_Paid",
+    "Total_Federal_Tax",
     "Total_ACA_Surcharge",
     "Total_Gross_Withdrawal",
     "Lifetime_Tax_Rate",
